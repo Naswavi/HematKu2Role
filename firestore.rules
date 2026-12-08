@@ -1,0 +1,327 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures for
+// the HematKu 2-role Flutter application (backward-compatible with
+// legacy 1-role documents in project `hematku-app-2026`):
+//
+// Collection: users
+// Document ID: {userId} (matches Firebase Auth UID)
+// Fields:
+//   - name: string (required, 1..100 chars) - User display name
+//   - email: string (required, 3..254 chars, valid email format) - User email (PII)
+//   - transactionNotifications: bool (required) - Transaction alert preference
+//   - monthlySummaryNotifications: bool (required) - Monthly summary alert preference
+//   - role: string (optional for legacy 1-role docs; 'user' | 'admin') - Access role;
+//           self-create may only omit or set 'user'; owner cannot modify on update;
+//           only another active admin may update
+//   - isActive: bool (optional for legacy 1-role docs; default true) - Account active flag;
+//               self-create may only omit or set true; owner cannot modify on update;
+//               only another active admin may update
+//   - createdAt: int (optional for legacy 1-role docs; epoch ms > 0, immutable) - Creation timestamp
+//
+// Subcollection: users/{userId}/transactions
+// Document ID: {transactionId}
+// Fields:
+//   - title: string (required, 1..150 chars) - Transaction title
+//   - amount: int (required, > 0) - Transaction amount
+//   - type: string (required, 'Pemasukan' | 'Pengeluaran') - Income or expense type
+//   - category: string (required, 1..80 chars) - Category label
+//   - date: string (required, 1..64 chars, ISO-8601 date string) - Transaction date
+//   - note: string (required, 0..500 chars) - Optional note text
+//   - createdAt: int (required, epoch ms > 0, immutable) - Creation timestamp
+//
+// Collection: categories
+// Document ID: {categoryId}
+// Fields:
+//   - name: string (required, 1..60 chars) - Category name
+//   - iconKey: string (required, 1..40 chars) - Icon identifier
+//   - createdAt: int (required, epoch ms > 0, immutable) - Creation timestamp
+//
+// Collection: announcements
+// Document ID: {announcementId}
+// Fields:
+//   - title: string (required, 1..120 chars) - Announcement headline
+//   - message: string (required, 1..1000 chars) - Announcement body
+//   - isActive: bool (required) - Visibility toggle
+//   - createdAt: int (required, epoch ms > 0, immutable) - Creation timestamp
+//   - createdByName: string (required, 1..100 chars, immutable) - Creator display name
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is from an authenticated user
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the target userId path
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the authenticated user is an active admin.
+    // Uses .get() defaults so legacy 1-role docs without role/isActive never error.
+    function isAdmin() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'user') == 'admin' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isActive', true) == true;
+    }
+
+    // Check if the authenticated user is active (backward-compatible with
+    // legacy 1-role accounts that may lack a user profile doc or isActive field).
+    function isActiveUser() {
+      return isAuthenticated() &&
+        (!exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isActive', true) == true);
+    }
+
+    // Validate that a map contains only allowed keys (blocks schema pollution)
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Validate that all required keys exist in a map
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Validate that specified fields are not modified during an update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate string type and length bounds (prevents 1MB DoS payloads)
+    function isValidString(value, minLen, maxLen) {
+      return value is string && value.size() >= minLen && value.size() <= maxLen;
+    }
+
+    // Validate email length (3..254 chars) and basic email format
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() >= 3 &&
+        email.size() <= 254 &&
+        email.matches('^[^\\s@]+@[^\\s@]+$');
+    }
+
+    // Validate positive epoch milliseconds integer
+    function isValidEpochMs(value) {
+      return value is int && value > 0;
+    }
+
+    // Validate ISO-8601 date or date-time string format (format check only)
+    function isValidIsoDateString(dateStr) {
+      return isValidString(dateStr, 1, 64) &&
+        dateStr.matches('^\\d{4}-\\d{2}-\\d{2}(T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?(Z|[+-]\\d{2}:\\d{2})?)?$');
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update rules)
+    // ===============================================================
+
+    // Validate full user profile document schema & types
+    function isValidUser(data) {
+      let allowedFields = [
+        'name',
+        'email',
+        'transactionNotifications',
+        'monthlySummaryNotifications',
+        'role',
+        'isActive',
+        'createdAt'
+      ];
+      let requiredFields = [
+        'name',
+        'email',
+        'transactionNotifications',
+        'monthlySummaryNotifications'
+      ];
+      return hasOnlyAllowedFields(data, allowedFields) &&
+        hasRequiredFields(data, requiredFields) &&
+        isValidString(data.name, 1, 100) &&
+        isValidEmail(data.email) &&
+        data.transactionNotifications is bool &&
+        data.monthlySummaryNotifications is bool &&
+        (!('role' in data) || data.role in ['user', 'admin']) &&
+        (!('isActive' in data) || data.isActive is bool) &&
+        (!('createdAt' in data) || isValidEpochMs(data.createdAt));
+    }
+
+    // Prevent privilege escalation or self-deactivation on initial user profile create
+    function isSafeSelfCreateUser(data) {
+      return (!('role' in data) || data.role == 'user') &&
+        (!('isActive' in data) || data.isActive == true);
+    }
+
+    // Ensure admin user-management updates only touch role and/or isActive
+    // without deleting those fields or modifying user PII/preferences
+    function isValidAdminUserUpdate() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      return affected.hasOnly(['role', 'isActive']) &&
+        (!affected.hasAny(['role']) ||
+          ('role' in request.resource.data && request.resource.data.role in ['user', 'admin'])) &&
+        (!affected.hasAny(['isActive']) ||
+          ('isActive' in request.resource.data && request.resource.data.isActive is bool));
+    }
+
+    // Validate transaction document schema & types
+    function isValidTransaction(data) {
+      let allowedFields = [
+        'title',
+        'amount',
+        'type',
+        'category',
+        'date',
+        'note',
+        'createdAt'
+      ];
+      return hasOnlyAllowedFields(data, allowedFields) &&
+        hasRequiredFields(data, allowedFields) &&
+        isValidString(data.title, 1, 150) &&
+        data.amount is int && data.amount > 0 &&
+        data.type in ['Pemasukan', 'Pengeluaran'] &&
+        isValidString(data.category, 1, 80) &&
+        isValidIsoDateString(data.date) &&
+        isValidString(data.note, 0, 500) &&
+        isValidEpochMs(data.createdAt);
+    }
+
+    // Validate category document schema & types
+    function isValidCategory(data) {
+      let allowedFields = ['name', 'iconKey', 'createdAt'];
+      return hasOnlyAllowedFields(data, allowedFields) &&
+        hasRequiredFields(data, allowedFields) &&
+        isValidString(data.name, 1, 60) &&
+        isValidString(data.iconKey, 1, 40) &&
+        isValidEpochMs(data.createdAt);
+    }
+
+    // Validate announcement document schema & types
+    function isValidAnnouncement(data) {
+      let allowedFields = ['title', 'message', 'isActive', 'createdAt', 'createdByName'];
+      return hasOnlyAllowedFields(data, allowedFields) &&
+        hasRequiredFields(data, allowedFields) &&
+        isValidString(data.title, 1, 120) &&
+        isValidString(data.message, 1, 1000) &&
+        data.isActive is bool &&
+        isValidEpochMs(data.createdAt) &&
+        isValidString(data.createdByName, 1, 100);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // User Profiles (contains PII: email, name, notification preferences)
+    match /users/{userId} {
+      // Owner can read their own profile (even if deactivated, so the app can display
+      // account status); active admins can read any user profile.
+      allow get: if isOwner(userId) || isAdmin();
+
+      // Only active admins can list user profiles (blocks PII enumeration by regular users).
+      allow list: if isAdmin();
+
+      // Users can only create their own profile and cannot self-assign admin or inactive status.
+      allow create: if isOwner(userId) &&
+        isValidUser(request.resource.data) &&
+        isSafeSelfCreateUser(request.resource.data);
+
+      // Update is strictly partitioned into two mutually exclusive paths:
+      // 1) Active owner updating only their own profile/notification fields (cannot alter role/isActive/createdAt).
+      // 2) Active admin updating ONLY role and/or isActive on ANOTHER user (cannot self-demote/deactivate).
+      allow update: if isValidUser(request.resource.data) && (
+        (
+          isOwner(userId) &&
+          isActiveUser() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'name',
+            'email',
+            'transactionNotifications',
+            'monthlySummaryNotifications'
+          ])
+        ) || (
+          isAdmin() &&
+          request.auth.uid != userId &&
+          isValidAdminUserUpdate()
+        )
+      );
+
+      // No client-side deletion of user profiles.
+      allow delete: if false;
+
+      // Private User Transactions Subcollection (strictly owner-only; admins have NO access)
+      match /transactions/{transactionId} {
+        allow read: if isOwner(userId) && isActiveUser();
+
+        allow create: if isOwner(userId) &&
+          isActiveUser() &&
+          isValidTransaction(request.resource.data);
+
+        allow update: if isOwner(userId) &&
+          isActiveUser() &&
+          isValidTransaction(request.resource.data) &&
+          areImmutableFieldsUnchanged(['createdAt']) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'title',
+            'amount',
+            'type',
+            'category',
+            'date',
+            'note'
+          ]);
+
+        allow delete: if isOwner(userId) && isActiveUser();
+      }
+    }
+
+    // Global Categories (readable by all active authenticated users; admin-managed)
+    match /categories/{categoryId} {
+      allow read: if isActiveUser();
+
+      allow create: if isAdmin() && isValidCategory(request.resource.data);
+
+      allow update: if isAdmin() &&
+        isValidCategory(request.resource.data) &&
+        areImmutableFieldsUnchanged(['createdAt']) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'name',
+          'iconKey'
+        ]);
+
+      allow delete: if isAdmin();
+    }
+
+    // Global Announcements (readable by all active authenticated users; admin-managed)
+    match /announcements/{announcementId} {
+      allow read: if isActiveUser();
+
+      allow create: if isAdmin() && isValidAnnouncement(request.resource.data);
+
+      allow update: if isAdmin() &&
+        isValidAnnouncement(request.resource.data) &&
+        areImmutableFieldsUnchanged(['createdAt', 'createdByName']) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'title',
+          'message',
+          'isActive'
+        ]);
+
+      allow delete: if isAdmin();
+    }
+
+    // Default Deny Everything Else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

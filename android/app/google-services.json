@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "607310630221",
+    "project_id": "hematku-2role-2026",
+    "storage_bucket": "hematku-2role-2026.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:607310630221:android:722fcd59de61d04c2a3b04",
+        "android_client_info": {
+          "package_name": "com.company.hematku"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBTTsjp80EJZaZw5BEGmV5EEVjJsLpJD1g"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
